@@ -154,8 +154,120 @@ const make = Effect.gen(function* () {
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+  const completedForProject = Effect.fnUntraced(function* (input: AgentSessionImportInput) {
+    const runtimeRows = yield* runtimes
+      .list()
+      .pipe(
+        Effect.mapError(
+          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+        ),
+      );
+    // The thread's project owns its transcripts: a linked worktree import records the worktree as cwd.
+    // A deleted thread's transcripts are not imported any more, so the scan reads them again.
+    return (yield* Effect.forEach(runtimeRows, (runtime) => {
+      const imported = AgentSessionScanner.decodeImportedTranscriptPayload(
+        runtime.runtimePayload,
+      ).pipe(Option.flatMapNullishOr((payload) => payload.importedTranscripts));
+      if (Option.isNone(imported) || imported.value.length === 0) return Effect.succeed([]);
+      return orchestrator.getThreadRecords(runtime.threadId, []).pipe(
+        Effect.map(({ thread }) =>
+          thread.projectId === input.projectId && thread.deletedAt === null ? imported.value : [],
+        ),
+        Effect.catch((cause) =>
+          isProjectionStoreThreadNotFoundError(cause.cause)
+            ? Effect.succeed([])
+            : Effect.fail(new AgentSessionScanError({ operation: "read-projects", cause })),
+        ),
+      );
+    })).flat();
+  });
+
+  const append = Effect.fn("AgentSessionImporter.append")(function* (
+    projectId: ProjectId,
+    threadId: ThreadId,
+    outcome: Extract<AgentSessionScanner.AgentSessionRecentThread, { _tag: "Appended" }>,
+  ) {
+    const { source, previous } = outcome;
+    return yield* threadCommands.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const current = yield* runtimes.getByThreadId({ threadId });
+        if (Option.isNone(current)) return;
+        const payload = AgentSessionScanner.decodeImportedTranscriptPayload(
+          current.value.runtimePayload,
+        );
+        if (
+          Option.isNone(payload) ||
+          !payload.value.importedTranscripts?.some(
+            (item) =>
+              item.filePath === previous.filePath &&
+              item.providerSessionId === previous.providerSessionId &&
+              item.size === previous.size &&
+              item.mtimeMs === previous.mtimeMs,
+          )
+        )
+          return;
+        const { thread, messages, runs, providerThreads } = yield* orchestrator.getThreadRecords(
+          threadId,
+          ["messages", "runs", "providerThreads"],
+        );
+        const owner = providerThreads.find((item) => item.id === thread.activeProviderThreadId);
+        if (
+          thread.projectId !== projectId ||
+          thread.historyOrigin !== "v1_import" ||
+          thread.deletedAt !== null ||
+          thread.archivedAt !== null ||
+          owner?.nativeThreadRef?.nativeId !== source.providerSessionId ||
+          owner.providerInstanceId !== source.providerInstanceId
+        )
+          return;
+
+        // Native output from turns that T3 drove already has its own events and checkpoints.
+        let through = 0;
+        for (const run of runs) {
+          if (run.completedAt === null) return;
+          through = Math.max(through, DateTime.toEpochMillis(run.completedAt));
+        }
+        // Resuming a compressed rollout changes the byte offsets. Only add the suffix
+        // after the last stored timestamp, never replace earlier history with a capped window.
+        if (previous.filePath !== source.filePath) {
+          for (const message of messages) {
+            through = Math.max(through, DateTime.toEpochMillis(message.createdAt) - 1);
+          }
+        }
+        const fresh = outcome.messages.filter((message) => Date.parse(message.createdAt) > through);
+        // A restart between event commit and cursor update can replay the previous batch.
+        const saved = new Map<string, number>();
+        for (const message of messages) {
+          if (message.runId !== null) continue;
+          const key = `${DateTime.formatIso(message.createdAt)}:${message.role}:${message.text}`;
+          saved.set(key, (saved.get(key) ?? 0) + 1);
+        }
+        const additions = fresh.filter((message) => {
+          const key = `${message.createdAt}:${message.role}:${message.text}`;
+          const count = saved.get(key) ?? 0;
+          if (!count) return true;
+          saved.set(key, count - 1);
+          return false;
+        });
+        if (additions.length > 0) {
+          const changes = additions.flatMap((message, offset) =>
+            messageEvents({ threadId, index: messages.length + offset, message }),
+          );
+          yield* eventSink.write({
+            events: yield* Effect.forEach(changes, (event) =>
+              Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({ ...event, id })),
+            ),
+          });
+        }
+        yield* runtimes.recordImportedTranscript({ threadId, source });
+      }),
+    );
+  });
+
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
+    live?: Stream.Stream<AgentSessionScanner.AgentSessionRecentThread, AgentSessionScanError>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
@@ -189,32 +301,8 @@ const make = Effect.gen(function* () {
               return isRuntimeModeAbove(mode, ceiling) ? ceiling : mode;
             }),
           );
-    const runtimeRows = yield* runtimes
-      .list()
-      .pipe(
-        Effect.mapError(
-          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-        ),
-      );
-    // The thread's project owns its transcripts: a linked worktree import records the worktree as cwd.
-    // A deleted thread's transcripts are not imported any more, so the scan reads them again.
-    const completedSources = (yield* Effect.forEach(runtimeRows, (runtime) => {
-      const imported = AgentSessionScanner.decodeImportedTranscriptPayload(
-        runtime.runtimePayload,
-      ).pipe(Option.flatMapNullishOr((payload) => payload.importedTranscripts));
-      if (Option.isNone(imported) || imported.value.length === 0) return Effect.succeed([]);
-      return orchestrator.getThreadRecords(runtime.threadId, []).pipe(
-        Effect.map(({ thread }) =>
-          thread.projectId === input.projectId && thread.deletedAt === null ? imported.value : [],
-        ),
-        Effect.catch((cause) =>
-          isProjectionStoreThreadNotFoundError(cause.cause)
-            ? Effect.succeed([])
-            : Effect.fail(new AgentSessionScanError({ operation: "read-projects", cause })),
-        ),
-      );
-    })).flat();
-    const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
+    const outcomes =
+      live ?? scanner.recentThreads(project.workspaceRoot, yield* completedForProject(input));
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
     let skippedCount = 0;
@@ -229,6 +317,12 @@ const make = Effect.gen(function* () {
         const threadId = ThreadId.make(
           `import:${source.providerInstanceId}:${source.providerSessionId}`,
         );
+        if (outcome._tag === "Appended") {
+          yield* append(input.projectId, threadId, outcome).pipe(
+            Effect.catch(() => Effect.logWarning("Live transcript update deferred")),
+          );
+          return;
+        }
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
           return;
@@ -273,6 +367,8 @@ const make = Effect.gen(function* () {
             { onConflict: "ignore" },
           );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
+          // A new path must not resurrect a deleted thread or replace another transcript.
+          if (live && Option.isSome(existing)) return null;
           if (Option.isSome(existing)) {
             if (existing.value.thread.projectId !== input.projectId) {
               return yield* new AgentSessionThreadProjectConflictError({
@@ -602,7 +698,15 @@ const make = Effect.gen(function* () {
     return yield* commit(messages);
   });
 
-  return { importRecentAgentThreads, importNativeHistory };
+  const syncLive = Effect.fn("AgentSessionImporter.syncLive")(function* (since: number) {
+    for (const batch of yield* scanner.liveBatches(since)) {
+      yield* importRecentAgentThreads(batch, batch.outcomes).pipe(
+        Effect.catch(() => Effect.logWarning("Live project update deferred")),
+      );
+    }
+  });
+
+  return { importRecentAgentThreads, importNativeHistory, syncLive };
 });
 
 type AgentSessionImporterShape = Effect.Success<typeof make>;

@@ -983,6 +983,70 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
+    it.effect("recognizes a resumed Codex rollout after decompression", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-live-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-live-codex-");
+        const workspaceRoot = yield* makeTempDir("t3code-live-workspace-");
+        const id = "019a5f00-0000-7000-8000-00000000000c";
+        const filePath = path.join(
+          codexHomePath,
+          "sessions",
+          "2026",
+          "08",
+          "20",
+          `rollout-2026-08-20T10-00-00-${id}.jsonl`,
+        );
+        const prompt = (message: string, timestamp: string) =>
+          encodeTranscriptRecord({
+            type: "event_msg",
+            timestamp,
+            payload: { type: "user_message", message },
+          }) + "\n";
+        const contents =
+          encodeTranscriptRecord({ type: "session_meta", payload: { id, cwd: workspaceRoot } }) +
+          "\n" +
+          prompt("First", "2026-08-20T10:00:00.000Z");
+        yield* writeCompressedTranscript({
+          filePath: filePath + ".zst",
+          contents,
+          mtimeMs: nowMs - 5000,
+        });
+        const input = { claudeHomePath, codexHomePath, workspaceRoot };
+        const [first] = yield* runRecentThreadOutcomes(input);
+        if (first?._tag !== "Importable") throw new Error("Missing initial import");
+        yield* writeTranscript({
+          filePath,
+          contents: contents + prompt("Continue", "2026-08-24T12:00:00.000Z"),
+          mtimeMs: nowMs,
+        });
+        const outcomes = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          const [batch] = yield* scanner.liveBatches(nowMs - 1000);
+          return batch ? Array.from(yield* Stream.runCollect(batch.outcomes)) : [];
+        }).pipe(
+          Effect.provide(
+            layerScannerTest({
+              ...input,
+              importedWorkspaceRoots: [workspaceRoot],
+              importedTranscripts: { cwd: workspaceRoot, sources: [first.source] },
+            }),
+          ),
+        );
+        expect(outcomes).toMatchObject([
+          {
+            _tag: "Appended",
+            previous: first.source,
+            source: { filePath, providerSessionId: id },
+            messages: [{ text: "First" }, { text: "Continue" }],
+          },
+        ]);
+      }),
+    );
+
     it.effect("imports recent Claude, Codex, and Pi sessions for the selected project only", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -1601,6 +1665,57 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         expect(imported.map((source) => source.providerSessionId).toSorted()).toEqual(sessionIds);
       }),
+    );
+
+    it.effect("follows an imported Claude file from a complete line boundary", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const now = "2026-08-24T12:00:00.000Z";
+        const nowMs = Date.parse(now);
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-live-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-live-codex-");
+        const workspaceRoot = yield* makeTempDir("t3code-live-workspace-");
+        const filePath = path.join(claudeHomePath, "projects", "-slug", "live.jsonl");
+        const line = (role: string, content: string) =>
+          encodeTranscriptRecord({
+            sessionId: "live",
+            cwd: workspaceRoot,
+            type: role,
+            timestamp: now,
+            message: { role, content },
+          });
+        const initial = line("user", "First") + "\n";
+        yield* writeTranscript({ filePath, contents: initial, mtimeMs: nowMs - 2000 });
+        const input = { claudeHomePath, codexHomePath, workspaceRoot };
+        const [first] = yield* runRecentThreadOutcomes(input);
+        if (first?._tag !== "Importable") throw new Error("Missing initial import");
+        const scan = Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          const [batch] = yield* scanner.liveBatches(nowMs + 1000);
+          return batch ? Array.from(yield* Stream.runCollect(batch.outcomes)) : [];
+        }).pipe(
+          Effect.provide(
+            layerScannerTest({
+              ...input,
+              importedWorkspaceRoots: [workspaceRoot],
+              importedTranscripts: { cwd: workspaceRoot, sources: [first.source] },
+            }),
+          ),
+        );
+        expect(yield* scan).toEqual([]);
+        const contents = initial + line("assistant", "New reply");
+        yield* writeTranscript({ filePath, contents, mtimeMs: nowMs });
+        expect(yield* scan).toEqual([]);
+        yield* writeTranscript({ filePath, contents: contents + "\n", mtimeMs: nowMs });
+        expect(yield* scan).toMatchObject([
+          {
+            _tag: "Appended",
+            previous: first.source,
+            messages: [{ role: "assistant", text: "New reply", createdAt: now }],
+          },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );
 
     it.effect("checks file identity and provider before skipping completed history", () =>

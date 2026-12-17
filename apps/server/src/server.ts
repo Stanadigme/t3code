@@ -50,6 +50,7 @@ import {
 import { pointServicePathAtRuntime, resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
+import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
@@ -988,6 +989,29 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const value = (yield* HostProcess.Environment).T3CODE_LIVE_SESSIONS_SINCE;
+      if (!value) return;
+      const since = Date.parse(value);
+      if (!Number.isFinite(since)) {
+        yield* Effect.logWarning("Invalid T3CODE_LIVE_SESSIONS_SINCE, live sessions disabled");
+        return;
+      }
+      const importer = yield* AgentSessionImporter.AgentSessionImporter;
+      yield* Effect.logInfo("Following external Claude Code and Codex sessions");
+      yield* Effect.forever(
+        Effect.sleep("2 seconds").pipe(
+          Effect.andThen(importer.syncLive(since)),
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Live session scan deferred"),
+          ),
+        ),
+      ).pipe(Effect.forkScoped);
+    }),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(

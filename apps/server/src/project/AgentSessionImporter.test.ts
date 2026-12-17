@@ -477,6 +477,38 @@ it.effect("counts only new threads when re-importing cached and recovered transc
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect("a replayed live batch never duplicates messages or drops earlier history", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const first = candidate(
+      CLAUDE_MODEL_SELECTION,
+      "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+      "claudeAgent",
+    );
+    const threadId = importId(first);
+    yield* (yield* makeImporter([first])).run;
+    const batch = yield* makeImporter([
+      {
+        _tag: "Appended",
+        previous: first.source,
+        source: { ...first.source, size: first.source.size + 100, mtimeMs: 3 },
+        messages: Array.from({ length: 201 }, (_, i) => ({
+          role: "assistant" as const,
+          text: "Reply " + i,
+          createdAt: timestamp,
+        })),
+      },
+    ]);
+    yield* batch.run;
+    yield* batch.run;
+    const { messages, runs } = yield* projections.getThreadRecords(threadId, ["messages", "runs"]);
+    expect(messages).toHaveLength(203);
+    expect(messages[0]?.text).toBe("Fix it");
+    expect(messages.at(-1)?.text).toBe("Reply 200");
+    expect(runs).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("re-import brings a continued transcript into an import thread with no runs", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
   trimAsciiWhitespace,
+  type ProjectId,
   type AgentSessionProjectCandidate,
   type AgentSessionProjectGit,
   type AgentSessionScanResult,
@@ -247,14 +248,29 @@ export type AgentSessionRecentThread =
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
     }
+  | {
+      readonly _tag: "Appended";
+      readonly previous: AgentSessionImportSource;
+      readonly source: AgentSessionImportSource;
+      readonly messages: ReadonlyArray<AgentSessionThreadMessage>;
+    }
   | { readonly _tag: "AlreadyImported"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Skipped" };
+
+interface LiveBatch {
+  readonly projectId: ProjectId;
+  readonly expectedWorkspaceRoot: string;
+  readonly outcomes: Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
+}
 
 export class AgentSessionScanner extends Context.Service<
   AgentSessionScanner,
   {
     readonly scan: Effect.Effect<AgentSessionScanResult, AgentSessionScanError>;
+    readonly liveBatches: (
+      since: number,
+    ) => Effect.Effect<ReadonlyArray<LiveBatch>, AgentSessionScanError>;
     readonly recentThreads: (
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
@@ -864,6 +880,37 @@ function parseAgentSessionRecords(
   };
 }
 
+// Codex also stores a response_item copy of a prompt, sometimes in a later write.
+// Only event_msg is the canonical user input on a live rollout.
+function appendedMessages(
+  source: AgentSessionImportSource,
+  records: ReadonlyArray<DecodedTranscriptRecord>,
+) {
+  const messages: AgentSessionThreadMessage[] = [];
+  for (const record of records) {
+    if (!record.timestamp || !Number.isFinite(Date.parse(record.timestamp))) continue;
+    const createdAt = normalizeTimestamp(record.timestamp, record.timestamp);
+    if (source.provider === "claudeAgent") {
+      const role = claudeRole(record);
+      if (!role || isHiddenClaudeRecord(record)) continue;
+      if (record.sessionId && record.sessionId !== source.providerSessionId) continue;
+      const { text } = claudeVisibleText(record);
+      if (text.trim()) messages.push({ role, text, createdAt });
+    } else if (record.type === "event_msg" && record.payload?.type === "user_message") {
+      const text = record.payload.message;
+      if (text?.trim()) messages.push({ role: "user", text, createdAt });
+    } else if (
+      record.type === "response_item" &&
+      record.payload?.type === "message" &&
+      record.payload.role === "assistant"
+    ) {
+      const text = extractText(record.payload.content);
+      if (text.trim()) messages.push({ role: "assistant", text, createdAt });
+    }
+  }
+  return messages;
+}
+
 function extractDecodedCwd(record: DecodedTranscriptRecord): string | null {
   const cwd = record.cwd?.trim() || record.payload?.cwd?.trim();
   return cwd && cwd.length > 0 ? cwd : null;
@@ -1447,7 +1494,9 @@ export const make = Effect.gen(function* () {
     source: AgentSessionSource,
     decompressionBudget: { bytesRemaining: number },
     prefix?: { readonly endByteOffset: number; readonly historyBytes: number },
+    live?: { readonly offset?: number },
   ) {
+    const appendOffset = live?.offset;
     const compressed = isCompressedTranscript(filePath);
     const readToEnd = compressed && prefix === undefined;
     const readBytes =
@@ -1466,6 +1515,12 @@ export const make = Effect.gen(function* () {
             if (!sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))) {
               return null;
             }
+            if (appendOffset !== undefined) {
+              if (compressed || appendOffset < 1 || appendOffset >= readBytes) return null;
+              yield* file.seek(BigInt(appendOffset - 1), "start");
+              const boundary = yield* file.readAlloc(1);
+              if (Option.isNone(boundary) || boundary.value[0] !== 10) return null;
+            }
             const readChunk = yield* transcriptChunkReader(file, filePath);
             const records: Array<DecodedTranscriptRecord> = [];
             const claudeHistory = createClaudeHistoryWindow();
@@ -1473,7 +1528,7 @@ export const make = Effect.gen(function* () {
             let claudeFields = emptyClaudeFields;
             let historyBytes = prefix?.historyBytes ?? 0;
             let recordBytes = 0;
-            let bytesRead = 0;
+            let bytesRead = appendOffset ?? 0;
             const reserve = (bytes: number) => {
               recordBytes += bytes;
               if (historyBytes + recordBytes > MAX_IMPORT_HISTORY_BYTES) {
@@ -1504,7 +1559,7 @@ export const make = Effect.gen(function* () {
                   claudeFields = foldClaudeFields(claudeFields, decoded.value);
                 }
                 if (shouldRetainDecodedRecord(source, decoded.value)) {
-                  if (source === "claudeAgent") {
+                  if (source === "claudeAgent" && appendOffset === undefined) {
                     historyBytes += recordBytes - claudeHistory.push(decoded.value, recordBytes);
                   } else if (
                     source === "pi" &&
@@ -1563,6 +1618,8 @@ export const make = Effect.gen(function* () {
               return null;
             }
 
+            // Leave an incomplete trailing record for the next pass.
+            if (live && recordStarted) return null;
             if (
               recordStarted &&
               !(yield* Effect.try({
@@ -1573,7 +1630,10 @@ export const make = Effect.gen(function* () {
               return null;
             return sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))
               ? {
-                  records: source === "claudeAgent" ? claudeHistory.records() : records,
+                  records:
+                    source === "claudeAgent" && appendOffset === undefined
+                      ? claudeHistory.records()
+                      : records,
                   droppedMessageCount: claudeHistory.droppedMessageCount(),
                   cwd,
                   claudeFields,
@@ -1949,7 +2009,13 @@ export const make = Effect.gen(function* () {
     }));
   });
 
-  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
+  // Back off on unreadable files and sessions outside registered projects. Any new write
+  // invalidates this delay immediately. Rebuild the map each pass to forget removed files.
+  type LiveAttempt = { identity: TranscriptIdentity; retryAt: number };
+  let liveAttempts = new Map<string, LiveAttempt>();
+  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* (
+    liveSince?: number,
+  ) {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
     );
@@ -1970,11 +2036,14 @@ export const make = Effect.gen(function* () {
       }),
       ({ source }) => `${source.providerInstanceId}\0${source.filePath}`,
     );
+    const now = yield* Clock.currentTimeMillis;
+    const pending = new Map<string, LiveAttempt>();
     const raw: Array<RawCandidate> = [];
     let truncated = false;
     let metadataTruncated = false;
 
     for (const source of ["claudeAgent", "codex", "pi"] as const) {
+      if (liveSince !== undefined && source === "pi") continue;
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
@@ -2093,7 +2162,32 @@ export const make = Effect.gen(function* () {
       }
       for (const result of discovered) {
         truncated ||= result.truncated;
-        transcriptCandidates.push(...result.transcripts);
+        for (const transcript of result.transcripts) {
+          if (liveSince !== undefined) {
+            if (!transcript.filePath.endsWith(".jsonl")) continue;
+            const key = `${transcript.providerInstanceId}\0${transcript.filePath}`;
+            const prior = importedByFile.get(key);
+            if (
+              prior
+                ? prior.some(({ source: item }) =>
+                    sameTranscriptIdentity(item, transcript.identity),
+                  )
+                : transcript.mtimeMs < liveSince && !importedByFile.has(key + ".zst")
+            )
+              continue;
+            const attempt = liveAttempts.get(key);
+            if (
+              attempt &&
+              attempt.retryAt > now &&
+              sameTranscriptIdentity(attempt.identity, transcript.identity)
+            ) {
+              pending.set(key, attempt);
+              continue;
+            }
+            pending.set(key, { identity: transcript.identity, retryAt: now + 30_000 });
+          }
+          transcriptCandidates.push(transcript);
+        }
       }
 
       transcriptCandidates.sort(
@@ -2121,7 +2215,18 @@ export const make = Effect.gen(function* () {
       metadataTruncated ||= metadataBudget.truncated;
     }
 
-    return { candidates: raw, truncated: truncated || metadataTruncated, metadataTruncated };
+    if (liveSince !== undefined) liveAttempts = pending;
+    return {
+      candidates: raw,
+      truncated: truncated || metadataTruncated,
+      metadataTruncated,
+      completed:
+        liveSince === undefined
+          ? []
+          : Array.from(importedByFile.values()).flatMap((items) =>
+              items.map((item) => item.source),
+            ),
+    };
   });
 
   let cachedCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null = null;
@@ -2227,6 +2332,7 @@ export const make = Effect.gen(function* () {
   const prepareRecentThreads = Effect.fn("AgentSessionScanner.prepareRecentThreads")(function* (
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
+    liveCandidates?: ReadonlyArray<RawCandidate>,
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
@@ -2238,10 +2344,13 @@ export const make = Effect.gen(function* () {
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
 
     // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
-    if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
-      cachedCandidates = yield* collectCandidates();
+    let candidates = liveCandidates;
+    if (candidates === undefined) {
+      if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
+        cachedCandidates = yield* collectCandidates();
+      }
+      candidates = cachedCandidates.candidates;
     }
-    const { candidates } = cachedCandidates;
 
     // The scan counts a linked worktree's sessions toward its main checkout, so import them with it.
     const candidateDirectories = candidates.flatMap((candidate) => {
@@ -2433,6 +2542,32 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
           const identity = transcriptIdentity(transcript.filePath, stats.value);
+          if (liveCandidates && completed?.length) {
+            const previous = completed.find(
+              (item) =>
+                item.provider === candidate.source &&
+                item.device === identity.device &&
+                fileIdKey(item.inode) === fileIdKey(identity.inode) &&
+                item.birthtimeMs === identity.birthtimeMs &&
+                item.size < identity.size,
+            );
+            if (!previous) return Option.none<AgentSessionRecentThread>();
+            const snapshot = yield* readTranscript(
+              transcript.filePath,
+              identity,
+              candidate.source,
+              decompressionBudget,
+              undefined,
+              { offset: previous.size },
+            );
+            if (!snapshot) return Option.none<AgentSessionRecentThread>();
+            return Option.some<AgentSessionRecentThread>({
+              _tag: "Appended",
+              previous,
+              source: { ...previous, ...identity },
+              messages: appendedMessages(previous, snapshot.records),
+            });
+          }
           const completedSource = completed?.find(
             (source) =>
               source.provider === candidate.source && sameTranscriptIdentity(source, identity),
@@ -2461,6 +2596,8 @@ export const make = Effect.gen(function* () {
             identity,
             candidate.source,
             decompressionBudget,
+            undefined,
+            liveCandidates ? {} : undefined,
           );
           if (snapshot === null) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
@@ -2538,6 +2675,22 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
           }
           importedSessions.add(sessionKey);
+          if (liveCandidates && source.provider === "codex") {
+            const previous = completedByFile
+              .get(`${source.providerInstanceId}\0${source.filePath}.zst`)
+              ?.find(
+                (item) =>
+                  item.provider === "codex" && item.providerSessionId === source.providerSessionId,
+              );
+            if (previous) {
+              return Option.some<AgentSessionRecentThread>({
+                _tag: "Appended",
+                previous,
+                source,
+                messages: appendedMessages(source, snapshot.records),
+              });
+            }
+          }
           return Option.some<AgentSessionRecentThread>({
             _tag: "Importable",
             thread:
@@ -2557,7 +2710,38 @@ export const make = Effect.gen(function* () {
     completedSources = [],
   ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
 
-  return AgentSessionScanner.of({ scan, recentThreads });
+  const liveBatches = Effect.fn("AgentSessionScanner.liveBatches")(function* (since: number) {
+    const { candidates, completed } = yield* collectCandidates(since);
+    if (!candidates.length) return [];
+    const directoryOf = (candidate: RawCandidate) =>
+      path.resolve(expandHomePath(candidate.cwd.trim(), homeDir));
+    const roots = yield* resolveDirectoryProjects(candidates.map(directoryOf));
+    const byProject = Map.groupBy(
+      candidates,
+      (candidate) => roots.get(directoryOf(candidate))?.key,
+    );
+    const projects = yield* projectStore
+      .listShells()
+      .pipe(
+        Effect.mapError(
+          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+        ),
+      );
+    const batches: LiveBatch[] = [];
+    for (const project of projects) {
+      if (project.archivedAt) continue;
+      const changed = byProject.get(yield* directoryIdentity(project.workspaceRoot));
+      if (!changed) continue;
+      batches.push({
+        projectId: project.id,
+        expectedWorkspaceRoot: project.workspaceRoot,
+        outcomes: Stream.unwrap(prepareRecentThreads(project.workspaceRoot, completed, changed)),
+      });
+    }
+    return batches;
+  });
+
+  return AgentSessionScanner.of({ scan, recentThreads, liveBatches });
 });
 
 export const layer = Layer.effect(AgentSessionScanner, make).pipe(
